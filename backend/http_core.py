@@ -128,6 +128,103 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(gate.board()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/occupancy":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.occupancy_board()) + (None, None, None)
+    if method == "GET" and path == "/api/gate/reconcile":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.reconcile()) + (None, None, None)
+    if method == "GET" and path.startswith("/api/gate/badge/"):
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        slot = path.rsplit("/", 1)[-1]
+        return json_bytes(gate.occupancy_badge(slot)) + (None, None, None)
+
+    # 池位指派：正式双写 / 旁路影子票 / 升正 / 沉档 / 占用视图
+    if method == "POST" and path == "/api/pools/assign":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import pools_svc
+        try:
+            item = pools_svc.assign_slot(body or {}, u["username"])
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 409) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+    if method == "POST" and path == "/api/pools/shadow":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import pools_svc
+        try:
+            item = pools_svc.register_shadow_intent(body or {}, u["username"])
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 400) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+    if method == "POST" and path.startswith("/api/pools/shadow/") and path.endswith("/promote"):
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import pools_svc
+        parts = path.strip("/").split("/")
+        try:
+            ticket_id = int(parts[3])
+        except Exception:
+            return json_bytes({"error": "bad ticket id"}, 400) + (None, None, None)
+        try:
+            item = pools_svc.promote_shadow(ticket_id, u["username"])
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 409) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+    if method == "POST" and path.startswith("/api/pools/shadow/") and path.endswith("/sink"):
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import pools_svc
+        parts = path.strip("/").split("/")
+        try:
+            ticket_id = int(parts[3])
+        except Exception:
+            return json_bytes({"error": "bad ticket id"}, 400) + (None, None, None)
+        try:
+            item = pools_svc.sink_shadow(ticket_id, u["username"])
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 400) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
+    if method == "GET" and path == "/api/pools/occupancy":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services import pools_svc
+        return json_bytes({"items": pools_svc.occupancy_list()}) + (None, None, None)
+    if method == "GET" and path.startswith("/api/pools/occupancy/"):
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services import pools_svc
+        slot = path.rsplit("/", 1)[-1]
+        return json_bytes(pools_svc.occupancy_detail(slot)) + (None, None, None)
+    if method == "GET" and path == "/api/fields/pending":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services import fields_svc
+        return json_bytes({"items": fields_svc.pending_todo()}) + (None, None, None)
 
     from services import API_MAP
     for slug, modname in API_MAP.items():

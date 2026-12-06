@@ -5,6 +5,69 @@ from typing import Any
 from db import connect
 
 
+def occupancy_badge(pool_slot: str) -> dict[str, Any]:
+    """占用徽：图边未落则不亮。只认正式图边。"""
+    with connect() as conn:
+        n_edge = conn.execute(
+            "SELECT COUNT(*) AS c FROM slot_edge WHERE pool_slot=? AND edge_status='正式'",
+            (pool_slot,),
+        ).fetchone()["c"]
+        n_main = conn.execute(
+            "SELECT COUNT(*) AS c FROM pool_slot WHERE pool_slot=? AND status='正式'",
+            (pool_slot,),
+        ).fetchone()["c"]
+    lit = n_edge > 0 and n_main > 0
+    return {
+        "pool_slot": pool_slot,
+        "lit": lit,
+        "detail": "主行+图边齐套，占用正式" if lit else "图边未落，占用不正式，徽不亮",
+    }
+
+
+def occupancy_board() -> dict[str, Any]:
+    """占用图附页：只列主行+正式图边齐套的池位；无图脏主行不出现。"""
+    with connect() as conn:
+        edges = conn.execute(
+            "SELECT e.pool_slot, e.pool_no, e.demold_no, e.edge_status, e.actor, e.created_at"
+            " FROM slot_edge e"
+            " INNER JOIN pool_slot s ON s.pool_slot=e.pool_slot AND s.status='正式'"
+            " WHERE e.edge_status='正式' ORDER BY e.id DESC"
+        ).fetchall()
+        shadows = conn.execute(
+            "SELECT pool_slot, pool_no, demold_no, ticket_status FROM shadow_slot_ticket"
+            " ORDER BY id DESC"
+        ).fetchall()
+    return {
+        "title": "占用图附页",
+        "edges": [dict(r) for r in edges],
+        "shadow_tickets": [dict(r) for r in shadows],
+    }
+
+
+def reconcile() -> dict[str, Any]:
+    """占用图边跨表双写联查账实对账：主行与正式图边必须一一对应。"""
+    with connect() as conn:
+        main_rows = conn.execute(
+            "SELECT pool_slot FROM pool_slot WHERE status='正式'"
+        ).fetchall()
+        edges = conn.execute(
+            "SELECT pool_slot FROM slot_edge WHERE edge_status='正式'"
+        ).fetchall()
+    main_slots = [r["pool_slot"] for r in main_rows]
+    edge_slots = [r["pool_slot"] for r in edges]
+    edge_set = set(edge_slots)
+    main_set = set(main_slots)
+    orphan_main = sorted(main_set - edge_set)   # 只插主行、图边空的假绿
+    orphan_edge = sorted(edge_set - main_set)   # 有图边无主行
+    return {
+        "main_rows": len(main_slots),
+        "edges": len(edge_slots),
+        "orphan_main": orphan_main,
+        "orphan_edge": orphan_edge,
+        "balanced": not orphan_main and not orphan_edge,
+    }
+
+
 def snapshot(ref: str = "") -> dict[str, Any]:
     with connect() as conn:
         packs = {

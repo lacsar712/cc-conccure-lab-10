@@ -7,6 +7,39 @@ from typing import Any
 from db import audit, connect, now_iso
 
 
+def pending_todo() -> list[dict[str, Any]]:
+    """同条件待办：改读占用图集合——主行+正式图边齐套才可见，无图占用一律不进。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT s.pool_slot, s.pool_no, s.demold_no, s.pool_c, s.status, e.edge_status"
+            " FROM pool_slot s"
+            " INNER JOIN slot_edge e ON e.pool_slot=s.pool_slot AND e.edge_status='正式'"
+            " WHERE s.status='正式' ORDER BY s.id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def is_promotable(ticket_id: int) -> bool:
+    """升正门闩：影子票只有在已升正且池位存在正式图边时才算可升正。
+
+    待升正/已沉档且无正式图边一律 False——禁止把无图占用刷成可升正假绿。
+    """
+    with connect() as conn:
+        ticket = conn.execute(
+            "SELECT * FROM shadow_slot_ticket WHERE id=?", (ticket_id,)
+        ).fetchone()
+        if not ticket:
+            return False
+        ticket = dict(ticket)
+        if ticket["ticket_status"] != "已升正":
+            return False
+        n = conn.execute(
+            "SELECT COUNT(*) AS c FROM slot_edge WHERE pool_slot=? AND edge_status='正式'",
+            (ticket["pool_slot"],),
+        ).fetchone()["c"]
+        return n > 0
+
+
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM field_cure ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -21,6 +54,16 @@ def get_item(item_id: int) -> dict[str, Any] | None:
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
+    # 带池位的同条件写入必须挂在正式占用图边上；影子票/无图主行不得刷成假绿
+    slot = str(data.get("pool_slot") or "").strip()
+    if slot:
+        with connect() as conn:
+            n = conn.execute(
+                "SELECT COUNT(*) AS c FROM slot_edge WHERE pool_slot=? AND edge_status='正式'",
+                (slot,),
+            ).fetchone()["c"]
+        if n == 0:
+            raise ValueError(f"池位 {slot} 无正式占用图边，同条件写入拒绝（禁止无图假绿）")
     data.setdefault("status", '未齐')
     data.setdefault("note", "")
     data.setdefault("actor", "system")

@@ -8,9 +8,15 @@
     const sum = await CU.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
   }
+  async function refreshPending() {
+    const rows = await CU.get(api + "/pending");
+    CU.renderTable(document.getElementById("pending-table"), rows.items || [],
+      ["pool_slot", "pool_no", "demold_no", "edge_status"]);
+  }
   function bind() {
     CU.wireChrome();
     document.getElementById("btn-refresh").onclick = () => refresh().catch((e) => CU.flash(e, true));
+    document.getElementById("btn-pending").onclick = () => refreshPending().catch((e) => CU.flash(e, true));
     document.getElementById("action-form").onsubmit = async (e) => {
       e.preventDefault();
       try {
@@ -35,7 +41,7 @@
   function start() {
     bind();
     setTimeout(async () => {
-      try { await CU.boot(title); await refresh(); }
+      try { await CU.boot(title); await refresh(); await refreshPending(); }
       catch (e) { CU.flash(e, true); }
     }, 50);
   }

@@ -20,6 +20,28 @@
       <div id="data-table"></div>
     </section>
     <section class="card">
+      <h2>池位指派（主行+图边同事务双写）</h2>
+      <form id="assign-form" class="grid-form" data-write-only>
+        <label>pool_slot 池位<input name="pool_slot" type="text" required placeholder="S-A1" /></label>
+        <label>pool_no 入池号<input name="pool_no" type="text" required value="POOL-03" /></label>
+        <label>demold_no 拆模号<input name="demold_no" type="text" required /></label>
+        <label>pool_c 温度<input name="pool_c" type="number" required value="20" /></label>
+        <button type="submit" data-write-only>正式指派（双写）</button>
+        <button type="button" id="btn-shadow" data-write-only>进旁路影子票</button>
+      </form>
+      <div class="row">
+        <label>查占用徽池位<input id="badge-slot" placeholder="S-A1" /></label>
+        <button type="button" id="btn-badge">看占用徽</button>
+        <span id="badge-out" class="chip">未查</span>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>占用图附页（图边空则不亮、不显示）</h2><button type="button" id="btn-board">刷新占用图</button></div>
+      <div id="occupancy-board"></div>
+      <h3>旁路影子票</h3>
+      <div id="shadow-board"></div>
+    </section>
+    <section class="card">
       <h2>本工序写入</h2>
       <form id="action-form" class="grid-form" data-write-only>
         <label>pool_no<input name="pool_no" type="text" required /></label>

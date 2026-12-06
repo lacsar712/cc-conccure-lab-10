@@ -4,7 +4,226 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import SlotConflict, audit, connect, immediate_tx, is_integrity_error, now_iso
+
+
+# ---------------------------------------------------------------------------
+# 池位指派：占用主行(pool_slot) 与 占用图边(slot_edge) 必须同事务双写
+# ---------------------------------------------------------------------------
+
+def _norm_assign_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    data = dict(payload or {})
+    slot = str(data.get("pool_slot") or "").strip()
+    pool_no = str(data.get("pool_no") or "").strip()
+    demold_no = str(data.get("demold_no") or "").strip()
+    if not slot:
+        raise ValueError("pool_slot不能为空")
+    if not pool_no:
+        raise ValueError("pool_no不能为空")
+    if not demold_no:
+        raise ValueError("demold_no不能为空")
+    if data.get("pool_c") in (None, ""):
+        raise ValueError("pool_c不能为空")
+    return {
+        "pool_slot": slot,
+        "pool_no": pool_no,
+        "demold_no": demold_no,
+        "pool_c": float(data["pool_c"]),
+        "note": str(data.get("note") or ""),
+    }
+
+
+def _insert_slot_edge(conn, slot: dict, edge_status: str, ticket_id: int | None, actor: str) -> int:
+    """落占用图边。单测可 monkeypatch 本函数模拟“漏图边”，整笔必须回滚。"""
+    cur = conn.execute(
+        "INSERT INTO slot_edge(pool_slot, pool_no, demold_no, edge_status, ticket_id, actor, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (slot["pool_slot"], slot["pool_no"], slot["demold_no"], edge_status, ticket_id,
+         actor, now_iso(), now_iso()),
+    )
+    return int(cur.lastrowid)
+
+
+def _record_reject(slot: str, demold_no: str, lane: str, reason: str, actor: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO slot_reject(pool_slot, demold_no, lane, reason, actor, created_at) VALUES (?,?,?,?,?,?)",
+            (slot, demold_no, lane, reason, actor, now_iso()),
+        )
+        conn.commit()
+
+
+def assign_slot(payload: dict[str, Any], actor: str) -> dict[str, Any]:
+    """甲路径正式指派：同事务写占用主行 + 占用图边；图边空则整笔回滚。"""
+    data = _norm_assign_payload(payload)
+    actor = actor or "system"
+    try:
+        with immediate_tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO pool_slot(pool_slot, pool_no, demold_no, pool_c, status, lane, note, actor, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (data["pool_slot"], data["pool_no"], data["demold_no"], data["pool_c"],
+                 "正式", "正式", data["note"], actor, now_iso(), now_iso()),
+            )
+            main_id = int(cur.lastrowid)
+            # 图边与主行同一事务；落不下来就一起回滚，禁止只插占用主行
+            _insert_slot_edge(conn, data, "正式", None, actor)
+            row = conn.execute("SELECT * FROM pool_slot WHERE id=?", (main_id,)).fetchone()
+            item = dict(row)
+    except Exception as exc:  # noqa: BLE001 - 需区分争用与图边失败并留拒因
+        if is_integrity_error(exc):
+            reason = f"池位 {data['pool_slot']} 已被占用，双指派被唯一约束拒绝"
+            _record_reject(data["pool_slot"], data["demold_no"], "正式", reason, actor)
+            raise SlotConflict(reason) from exc
+        reason = f"指派失败：占用图边未落（{exc}），占用主行整笔回滚"
+        _record_reject(data["pool_slot"], data["demold_no"], "正式", reason, actor)
+        raise
+    audit("pool_slot", item["id"], "assign", "正式指派双写主行+图边", actor)
+    return item
+
+
+def _insert_occupancy_main_only(payload: dict[str, Any], actor: str) -> dict[str, Any]:
+    """测试/对账夹具：只插占用主行不插图边，制造“假绿”脏数据，只读视图必须拒收。"""
+    data = _norm_assign_payload(payload)
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO pool_slot(pool_slot, pool_no, demold_no, pool_c, status, lane, note, actor, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (data["pool_slot"], data["pool_no"], data["demold_no"], data["pool_c"],
+             "正式", "正式", data["note"], actor or "system", now_iso(), now_iso()),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM pool_slot WHERE id=?", (int(cur.lastrowid),)).fetchone()
+    return dict(row)
+
+
+def occupancy_list(limit: int = 200) -> list[dict[str, Any]]:
+    """入池列表：只认主行+正式图边齐套的占用（INNER JOIN，无图主行自动出局）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT s.* FROM pool_slot s"
+            " INNER JOIN slot_edge e ON e.pool_slot=s.pool_slot AND e.edge_status='正式'"
+            " WHERE s.status='正式' ORDER BY s.id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def occupancy_detail(pool_slot: str) -> dict[str, Any]:
+    """入池详情：正式占用（若齐套）+ 最新拒因。"""
+    with connect() as conn:
+        main = conn.execute(
+            "SELECT s.* FROM pool_slot s"
+            " INNER JOIN slot_edge e ON e.pool_slot=s.pool_slot AND e.edge_status='正式'"
+            " WHERE s.pool_slot=? AND s.status='正式'",
+            (pool_slot,),
+        ).fetchone()
+        edge_n = conn.execute(
+            "SELECT COUNT(*) AS c FROM slot_edge WHERE pool_slot=? AND edge_status='正式'",
+            (pool_slot,),
+        ).fetchone()["c"]
+        reject = conn.execute(
+            "SELECT reason FROM slot_reject WHERE pool_slot=? ORDER BY id DESC LIMIT 1",
+            (pool_slot,),
+        ).fetchone()
+    reject_reason = str(reject["reason"]) if reject else ""
+    return {
+        "pool_slot": pool_slot,
+        "rejected": main is None and bool(reject_reason),
+        "reject_reason": reject_reason,
+        "main_row": dict(main) if main else None,
+        "formal_edges": edge_n,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 乙路径：旁路账册影子票，双写两轨；正式 pools 与正式图边零改
+# ---------------------------------------------------------------------------
+
+def register_shadow_intent(payload: dict[str, Any], actor: str) -> dict[str, Any]:
+    data = _norm_assign_payload(payload)
+    actor = actor or "system"
+    with immediate_tx() as conn:
+        cur = conn.execute(
+            "INSERT INTO shadow_slot_ticket(pool_slot, pool_no, demold_no, pool_c, lane, ticket_status, note, actor, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (data["pool_slot"], data["pool_no"], data["demold_no"], data["pool_c"],
+             "影子", "待升正", data["note"], actor, now_iso(), now_iso()),
+        )
+        ticket_id = int(cur.lastrowid)
+        # 两轨：影子票 + 影子图边（影子态，绝不写正式 slot_edge/pool_slot）
+        _insert_slot_edge(conn, data, "影子", ticket_id, actor)
+        row = conn.execute("SELECT * FROM shadow_slot_ticket WHERE id=?", (ticket_id,)).fetchone()
+        ticket = dict(row)
+    audit("shadow_slot_ticket", ticket["id"], "shadow", "旁路影子占用票双写两轨", actor)
+    return ticket
+
+
+def _get_ticket(conn, ticket_id: int) -> dict:
+    row = conn.execute("SELECT * FROM shadow_slot_ticket WHERE id=?", (ticket_id,)).fetchone()
+    if not row:
+        raise ValueError("影子票不存在")
+    return dict(row)
+
+
+def promote_shadow(ticket_id: int, actor: str) -> dict[str, Any]:
+    """升正：影子票转正，同事务补正式占用主行、影子图边转正式图边。"""
+    actor = actor or "system"
+    with immediate_tx() as conn:
+        ticket = _get_ticket(conn, ticket_id)
+        if ticket["ticket_status"] == "已沉档":
+            raise ValueError("影子票已沉只读归档，禁止升正")
+        if ticket["ticket_status"] == "已升正":
+            raise ValueError("影子票已升正，禁止重复升正")
+        try:
+            cur = conn.execute(
+                "INSERT INTO pool_slot(pool_slot, pool_no, demold_no, pool_c, status, lane, note, actor, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (ticket["pool_slot"], ticket["pool_no"], ticket["demold_no"], ticket["pool_c"],
+                 "正式", "正式", "由影子票升正", actor, now_iso(), now_iso()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if is_integrity_error(exc):
+                raise SlotConflict(f"池位 {ticket['pool_slot']} 已被正式占用，影子票无法升正") from exc
+            raise
+        main_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE slot_edge SET edge_status='正式', ticket_id=NULL, updated_at=? WHERE ticket_id=?",
+            (now_iso(), ticket_id),
+        )
+        conn.execute(
+            "UPDATE shadow_slot_ticket SET ticket_status='已升正', updated_at=? WHERE id=?",
+            (now_iso(), ticket_id),
+        )
+        row = conn.execute("SELECT * FROM pool_slot WHERE id=?", (main_id,)).fetchone()
+        item = dict(row)
+    audit("pool_slot", item["id"], "promote", f"影子票{ticket_id}升正双写", actor)
+    return item
+
+
+def sink_shadow(ticket_id: int, actor: str) -> dict[str, Any]:
+    """无图占用沉只读归档：影子票置已沉档，永不进正式待办。"""
+    with immediate_tx() as conn:
+        ticket = _get_ticket(conn, ticket_id)
+        if ticket["ticket_status"] == "已沉档":
+            return ticket
+        conn.execute(
+            "UPDATE shadow_slot_ticket SET ticket_status='已沉档', updated_at=? WHERE id=?",
+            (now_iso(), ticket_id),
+        )
+        row = conn.execute("SELECT * FROM shadow_slot_ticket WHERE id=?", (ticket_id,)).fetchone()
+        out = dict(row)
+    audit("shadow_slot_ticket", ticket_id, "sink", "无图占用沉只读归档", actor or "system")
+    return out
+
+
+def shadow_archive() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shadow_slot_ticket WHERE ticket_status='已沉档' ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:

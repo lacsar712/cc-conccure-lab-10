@@ -20,10 +20,15 @@
       <div id="data-table"></div>
     </section>
     <section class="card">
+      <div class="card-head"><h2>同条件待办（改读占用图集合，无图占用不显示）</h2><button type="button" id="btn-pending">刷新待办</button></div>
+      <div id="pending-table"><p class="muted">加载中…</p></div>
+    </section>
+    <section class="card">
       <h2>本工序写入</h2>
       <form id="action-form" class="grid-form" data-write-only>
         <label>field_no<input name="field_no" type="text" required /></label>
         <label>pool_no<input name="pool_no" type="text" required /></label>
+        <label>pool_slot 池位（须有正式图边）<input name="pool_slot" type="text" placeholder="S-A1，留空则不校验池位" /></label>
         <label>site_c<input name="site_c" type="number" required /></label>
         <label>status<input name="status" type="text" required /></label>
         <label>note<input name="note" type="text" /></label>
